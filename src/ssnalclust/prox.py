@@ -3,6 +3,66 @@
 import numpy as np
 
 
+def row_norms(values, ord=2):
+    """Compute overflow- and underflow-safe row norms for ord in {1, 2, inf}."""
+    values = np.asarray(values, dtype=float)
+    if values.ndim != 2:
+        raise ValueError("values must be 2D")
+    if values.shape[0] == 0 or values.shape[1] == 0:
+        return np.zeros(values.shape[0], dtype=float)
+    if ord == np.inf:
+        return np.max(np.abs(values), axis=1)
+    if ord == 1:
+        return np.sum(np.abs(values), axis=1)
+    if ord == 2:
+        scale = np.max(np.abs(values), axis=1)
+        scaled = np.zeros_like(values)
+        np.divide(values, scale[:, None], out=scaled, where=scale[:, None] > 0)
+        return scale * np.sqrt(np.einsum("ij,ij->i", scaled, scaled))
+    raise ValueError("ord must be 1, 2, or np.inf")
+
+
+def frobenius_norm(values):
+    """Compute overflow- and underflow-safe Frobenius norm."""
+    arr = np.asarray(values, dtype=float)
+    if arr.size == 0:
+        return 0.0
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0 or not np.isfinite(scale):
+        return scale
+    scaled = arr / scale
+    return float(scale * np.sqrt(np.sum(scaled * scaled)))
+
+
+def _project_l1_ball(values, radii):
+    """Vectorized cancellation-free water-filling projection onto L1 balls."""
+    result = values.copy()
+    with np.errstate(over="ignore"):
+        outside = np.sum(np.abs(values), axis=1) > radii
+    v = np.abs(values[outside])
+    if len(v):
+        ordered = np.sort(v, axis=1)[:, ::-1]
+        n_rows, n_cols = ordered.shape
+        r = radii[outside]
+        # Cumulative water-filling cost to drop the top k coordinates down to
+        # ordered[:, k]. Using adjacent differences avoids cancelling huge
+        # nearly-equal coordinates against a small radius.
+        cum_cost = np.zeros((n_rows, n_cols), dtype=float)
+        if n_cols > 1:
+            diffs = ordered[:, :-1] - ordered[:, 1:]
+            k = np.arange(1, n_cols, dtype=float)
+            with np.errstate(over="ignore"):
+                np.cumsum(diffs * k, axis=1, out=cum_cost[:, 1:])
+        active = np.maximum(1, np.sum(cum_cost < r[:, None], axis=1))
+        rows = np.arange(n_rows)
+        level = ordered[rows, active - 1]
+        budget = r - cum_cost[rows, active - 1]
+        above = v >= level[:, None]
+        projected = np.where(above, v - level[:, None] + (budget / active)[:, None], 0.0)
+        result[outside] = np.sign(values[outside]) * projected
+    return result
+
+
 def project_dual(values, radii, penalty="l2"):
     """Project rows onto balls dual to ``penalty`` with given radii.
 
@@ -31,27 +91,7 @@ def project_dual(values, radii, penalty="l2"):
         result[outside] = scaled[outside] / norms[outside, None] * radii[outside, None]
         return result
     if penalty == "linf":
-        # Water filling in descending order avoids subtracting a huge
-        # threshold from huge, nearly equal coordinates to obtain tiny ones.
-        result = values.copy()
-        with np.errstate(over="ignore"):
-            outside = np.sum(np.abs(values), axis=1) > radii
-        v = np.abs(values[outside])
-        if len(v):
-            ordered = np.sort(v, axis=1)[:, ::-1]
-            budget = radii[outside].copy()
-            active = np.ones(len(v), dtype=int)
-            for k in range(1, values.shape[1]):
-                with np.errstate(over="ignore"):
-                    cost = k * (ordered[:, k - 1] - ordered[:, k])
-                include = (active == k) & (cost < budget)
-                budget[include] -= cost[include]
-                active[include] = k + 1
-            level = ordered[np.arange(len(v)), active - 1]
-            above = v >= level[:, None]
-            projected = np.where(above, v - level[:, None] + (budget / active)[:, None], 0.0)
-            result[outside] = np.sign(values[outside]) * projected
-        return result
+        return _project_l1_ball(values, radii)
     raise ValueError("penalty must be 'l1', 'l2', or 'linf'")
 
 
@@ -63,4 +103,4 @@ def prox_norm(values, radii, penalty="l2"):
 def penalty_value(values, radii, penalty):
     """Evaluate a weighted sum of row norms."""
     order = {"l1": 1, "l2": 2, "linf": np.inf}[penalty]
-    return float(radii @ np.linalg.norm(values, ord=order, axis=1))
+    return float(radii @ row_norms(values, ord=order))

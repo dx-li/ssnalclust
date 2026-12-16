@@ -7,12 +7,13 @@ import numpy as np
 from scipy.sparse.csgraph import connected_components
 
 from .graph import graph_from_weights
-from .prox import project_dual, prox_norm
+from .prox import frobenius_norm, project_dual, row_norms
+from .serialization import _StatusResultMixin
 from .solvers import _positive
 
 
-@dataclass
-class MissingResult:
+@dataclass(repr=False)
+class MissingResult(_StatusResultMixin):
     """Masked-loss solution with true normalized KKT diagnostics.
 
     The masked quadratic is not strictly convex on missing coordinates, so
@@ -33,7 +34,20 @@ class MissingResult:
     certificate_model: str = "observed_range_box"
 
 
-def solve_missing(X, weights, gamma=1.0, penalty="l2", tol=1e-6, max_iter=10000, observed=None):
+def solve_missing(
+    X,
+    weights,
+    gamma=1.0,
+    penalty="l2",
+    tol=1e-6,
+    max_iter=10000,
+    observed=None,
+    *,
+    x0=None,
+    dual0=None,
+    store_history=True,
+    check_every=1,
+):
     """Minimize a masked fidelity loss plus graph fusion using PDHG.
 
     The objective is ``0.5 * sum(observed * (U-X)**2)`` plus
@@ -100,6 +114,14 @@ def solve_missing(X, weights, gamma=1.0, penalty="l2", tol=1e-6, max_iter=10000,
     _positive(tol, "tol")
     if isinstance(max_iter, (bool, np.bool_)) or not isinstance(max_iter, Integral) or max_iter < 1:
         raise ValueError("max_iter must be a positive integer")
+    if not isinstance(store_history, (bool, np.bool_)):
+        raise ValueError("store_history must be boolean")
+    if (
+        isinstance(check_every, (bool, np.bool_))
+        or not isinstance(check_every, Integral)
+        or check_every < 1
+    ):
+        raise ValueError("check_every must be a positive integer")
     if penalty not in ("l2", "l1", "linf"):
         raise ValueError("penalty must be 'l2', 'l1', or 'linf'")
     b, edge_weights = graph_from_weights(weights, len(raw))
@@ -130,8 +152,24 @@ def solve_missing(X, weights, gamma=1.0, penalty="l2", tol=1e-6, max_iter=10000,
     means = np.zeros_like(lower)
     # Divide before summation to avoid overflowing a finite component mean.
     np.add.at(means, components, x / counts[components])
-    u = np.where(mask, x, means[components])
-    z = np.zeros((len(radii), raw.shape[1]))
+    if x0 is not None:
+        if np.iscomplexobj(x0):
+            raise ValueError("x0 must be real")
+        x0_arr = np.array(x0, dtype=float, copy=True)
+        if x0_arr.shape != raw.shape or not np.isfinite(x0_arr).all():
+            raise ValueError("x0 must be finite with the shape of X")
+        u = np.clip(x0_arr - offset, 0.0, widths)
+    else:
+        u = np.where(mask, x, means[components])
+    if dual0 is not None:
+        if np.iscomplexobj(dual0):
+            raise ValueError("dual0 must be real")
+        z = np.array(dual0, dtype=float, copy=True)
+        if z.shape != (len(radii), raw.shape[1]) or not np.isfinite(z).all():
+            raise ValueError("dual0 must be finite with shape (n_edges, n_features)")
+        z = project_dual(z, radii, penalty)
+    else:
+        z = np.zeros((len(radii), raw.shape[1]))
 
     def diagnostics(iteration):
         # Certify the representable centers actually returned to the caller.
@@ -140,15 +178,16 @@ def solve_missing(X, weights, gamma=1.0, penalty="l2", tol=1e-6, max_iter=10000,
         bt = b.T @ z
         gradient = np.zeros_like(raw)
         np.subtract(restored, raw, out=gradient, where=mask)
-        stationarity = np.linalg.norm(gradient + bt) / (
-            1 + np.linalg.norm(gradient) + np.linalg.norm(bt)
+        stationarity = frobenius_norm(gradient + bt) / (
+            1 + frobenius_norm(gradient) + frobenius_norm(bt)
         )
-        residual = differences - prox_norm(differences + z, radii, penalty)
-        subgradient = np.linalg.norm(residual) / (
-            1 + np.linalg.norm(differences) + np.linalg.norm(z)
+        # Moreau-equivalent cancellation-free residual: d - prox(d + z) = proj(z + d) - z.
+        residual = project_dual(z + differences, radii, penalty) - z
+        subgradient = frobenius_norm(residual) / (
+            1 + frobenius_norm(differences) + frobenius_norm(z)
         )
         order = {"l1": 1, "l2": 2, "linf": np.inf}[penalty]
-        group_penalties = radii * np.linalg.norm(differences, ord=order, axis=1)
+        group_penalties = radii * row_norms(differences, ord=order)
         objective = 0.5 * np.sum(gradient**2) + np.sum(group_penalties)
         # Express the observed scalar minimizer as X + displacement without
         # rounding that sum. This keeps small dual corrections at large X.
@@ -194,21 +233,28 @@ def solve_missing(X, weights, gamma=1.0, penalty="l2", tol=1e-6, max_iter=10000,
             "kkt_residual": float(max(stationarity, subgradient)),
         }
 
-    history = [diagnostics(0)]
+    last = diagnostics(0)
+    history = [last] if store_history else []
     extrapolated = u.copy()
     degree = np.asarray(abs(b).sum(axis=0)).ravel()
-    # ||B||² <= 2 * max_degree, so tau * sigma * ||B||² < 1.
-    step = 0.99 / np.sqrt(max(1.0, 2 * degree.max()))
+    # Diagonal Pock-Chambolle preconditioning: ||Sigma^{1/2} B T^{1/2}||_2 <= 0.99 < 1.
+    pos_degree = degree[degree > 0]
+    d_ref = float(np.median(pos_degree)) if len(pos_degree) else 1.0
+    scale = np.sqrt(0.5 * d_ref)
+    tau = ((0.99 * scale) / np.maximum(degree, 1.0))[:, None]
+    sigma = 0.99 / (2.0 * scale)
     for iteration in range(1, max_iter + 1):
-        if max(history[-1]["kkt_residual"], history[-1]["relative_gap"]) <= tol:
+        if max(last["kkt_residual"], last["relative_gap"]) <= tol:
             break
-        z = project_dual(z + step * (b @ extrapolated), radii, penalty)
+        z = project_dual(z + sigma * (b @ extrapolated), radii, penalty)
         previous = u
-        u = (u - step * (b.T @ z) + step * x) / (1 + step * mask)
+        u = (u - tau * (b.T @ z) + tau * x) / (1 + tau * mask)
         u = np.clip(u, 0, widths)
         extrapolated = 2 * u - previous
-        history.append(diagnostics(iteration))
-    last = history[-1]
+        if iteration % check_every == 0 or iteration == max_iter:
+            last = diagnostics(iteration)
+            if store_history:
+                history.append(last)
     return MissingResult(
         np.clip(u + offset, offset, upper[components]),
         z,

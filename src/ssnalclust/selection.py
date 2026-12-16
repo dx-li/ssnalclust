@@ -8,10 +8,11 @@ from scipy.sparse.csgraph import connected_components
 
 from .graph import graph_from_weights
 from .missing import MissingResult, solve_missing
+from .serialization import _StatusResultMixin
 
 
-@dataclass
-class SelectionResult:
+@dataclass(repr=False)
+class SelectionResult(_StatusResultMixin):
     """Holdout scores, masks, candidate fits, and the selected full-data fit."""
 
     best_gamma: float

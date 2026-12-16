@@ -1,5 +1,7 @@
 include .gitattributes
-include CITATION.cff CHANGELOG.md CONTRIBUTING.md
+include AGENTS.md llms.txt CITATION.cff CHANGELOG.md CONTRIBUTING.md
+include formal/README.md formal/SsnalClustFormal.lean formal/lakefile.toml formal/lake-manifest.json formal/lean-toolchain
+recursive-include formal/SsnalClustFormal *.lean
 recursive-include docs *.md *.json *.jsonl *.txt *.npz *.png *.rst *.py *.css
 recursive-include examples *.py *.R
 recursive-include .github *.yml *.md
@@ -7,3 +9,8 @@ recursive-include scripts *.py
 recursive-include tests *.py
 
 recursive-include examples/data *.md *.tes *.names *.data *.csv *.txt
+
+prune formal/.lake
+prune .venv
+prune build
+prune dist

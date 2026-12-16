@@ -10,13 +10,15 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator, cg
+from scipy import sparse
+from scipy.sparse.linalg import LinearOperator, cg, splu
 
-from .prox import penalty_value, project_dual, prox_norm
+from .prox import frobenius_norm, penalty_value, project_dual, prox_norm, row_norms
+from .serialization import _StatusResultMixin
 
 
-@dataclass
-class SolverResult:
+@dataclass(repr=False)
+class SolverResult(_StatusResultMixin):
     """Solution and independently evaluated optimality diagnostics.
 
     ``gap`` is the absolute primal-dual gap; ``relative_gap`` divides by
@@ -62,23 +64,51 @@ def _diagnostics(x, u, z, b, radii, penalty, mass):
     z = project_dual(z, radii, penalty)
     bt = b.T @ z
     differences = b @ u
-    fusion = penalty_value(differences, radii, penalty)
+    order = {"l1": 1, "l2": 2, "linf": np.inf}[penalty]
+    edge_norms = row_norms(differences, ord=order)
+    group_penalties = radii * edge_norms
+    fusion = float(np.sum(group_penalties))
     primal = 0.5 * np.sum(mass * (u - x) ** 2) + fusion
-    dual = np.sum(x * bt) - 0.5 * np.sum(bt**2 / mass)
+    # Exact graph adjoint identity <X, B^T Z> = <B X, Z> avoids offset cancellation.
+    dual = np.sum((b @ x) * z) - 0.5 * np.sum(bt**2 / mass)
     if not np.isfinite(primal) or not np.isfinite(dual):
         raise FloatingPointError("Objective overflowed; center or rescale X and weights")
     stationarity_vector = mass * (u - x) + bt
     # Fenchel gaps avoid cancellation between large primal/dual objectives.
-    order = {"l1": 1, "l2": 2, "linf": np.inf}[penalty]
-    edge_norms = np.linalg.norm(differences, ord=order, axis=1)
-    slack = radii * edge_norms - np.sum(z * differences, axis=1)
+    pairings = np.einsum("ij,ij->i", z, differences)
+    if penalty == "l2":
+        # Cancellation-free L2 Fenchel slack:
+        # r*||d|| - <z, d> = (r - ||z||)*||d|| + 0.5*||z||*||d||*||d_hat - z_hat||^2
+        # Preserves small angular slacks (theta^2 ~ 1e-19) lost in r*||d|| - <z, d>.
+        z_norms = row_norms(z, ord=2)
+        d_hat = np.zeros_like(differences)
+        z_hat = np.zeros_like(z)
+        np.divide(differences, edge_norms[:, None], out=d_hat, where=edge_norms[:, None] > 0)
+        np.divide(z, z_norms[:, None], out=z_hat, where=z_norms[:, None] > 0)
+        both_pos = (edge_norms > 0) & (z_norms > 0)
+        angle_diff = np.where(both_pos[:, None], d_hat - z_hat, 0.0)
+        angular = 0.5 * z_norms * edge_norms * np.einsum("ij,ij->i", angle_diff, angle_diff)
+        radial = np.maximum(radii - z_norms, 0.0) * edge_norms
+        slack = radial + angular
+        if not np.isfinite(slack).all():
+            raise FloatingPointError("Edge Fenchel gap overflowed; center or rescale X and weights")
+    else:
+        slack = group_penalties - pairings
+        roundoff = 64 * np.finfo(float).eps * (group_penalties + np.abs(pairings))
+        if not np.isfinite(slack).all() or np.any(slack < -roundoff):
+            raise FloatingPointError("Negative edge Fenchel gap exceeds floating-point roundoff")
     scaled_stationarity = np.sqrt(mass) * (u - x) + bt / np.sqrt(mass)
-    gap = float(0.5 * np.sum(scaled_stationarity**2) + np.maximum(slack, 0).sum())
-    stationarity = np.linalg.norm(stationarity_vector) / (
-        1 + np.linalg.norm(mass * (u - x)) + np.linalg.norm(bt)
+    gap = float(0.5 * np.sum(scaled_stationarity**2) + np.maximum(slack, 0.0).sum())
+    if not np.isfinite(gap):
+        raise FloatingPointError("Duality gap overflowed; center or rescale X and weights")
+    stationarity = frobenius_norm(stationarity_vector) / (
+        1 + frobenius_norm(mass * (u - x)) + frobenius_norm(bt)
     )
-    residual = differences - prox_norm(differences + z, radii, penalty)
-    subgradient = np.linalg.norm(residual) / (1 + np.linalg.norm(differences) + np.linalg.norm(z))
+    # Moreau-equivalent cancellation-free residual: d - prox(d + z) = proj(z + d) - z.
+    residual = project_dual(z + differences, radii, penalty) - z
+    subgradient = frobenius_norm(residual) / (
+        1 + frobenius_norm(differences) + frobenius_norm(z)
+    )
     return dict(
         objective=float(primal),
         dual_objective=float(dual),
@@ -134,28 +164,61 @@ def _newton_operator(u, z, b, radii, sigma, mass):
         transformed *= scale[:, None]
         return (mass * direction + sigma * (b.T @ transformed)).ravel()
 
-    diagonal_edges = scale[:, None] * (1 - unit**2)
-    diagonal = mass + sigma * (b.power(2).T @ diagonal_edges)
     operator = LinearOperator((u.size, u.size), matvec=matvec, dtype=float)
-    preconditioner = LinearOperator(
-        operator.shape, matvec=lambda v: v / diagonal.ravel(), dtype=float
-    )
+    fused = (~outside) & (radii > 0)
+    preconditioner = None
+    # For n >= 16 with active fused edges and sample-wise mass, factor the
+    # scalar SPD fused-cluster Laplacian M + sigma * B_F^T B_F <= H(U).
+    if (
+        u.shape[0] >= 16
+        and np.any(fused)
+        and (np.ndim(mass) == 0 or (np.ndim(mass) == 2 and mass.shape == (u.shape[0], 1)))
+    ):
+        b_fused = b[fused]
+        mass_vec = (
+            np.full(u.shape[0], float(mass))
+            if np.ndim(mass) == 0
+            else np.asarray(mass, dtype=float).ravel()
+        )
+        l_fused = sparse.diags(mass_vec) + sigma * (b_fused.T @ b_fused)
+        if np.isfinite(l_fused.data).all():
+            try:
+                lu = splu(l_fused.tocsc())
+
+                def precond_matvec(v):
+                    return lu.solve(v.reshape(u.shape)).ravel()
+
+                preconditioner = LinearOperator(
+                    operator.shape, matvec=precond_matvec, dtype=float
+                )
+            except (RuntimeError, MemoryError, ValueError):
+                preconditioner = None
+    if preconditioner is None:
+        diagonal_edges = scale[:, None] * (1 - unit**2)
+        diagonal = mass + sigma * (b.power(2).T @ diagonal_edges)
+        preconditioner = LinearOperator(
+            operator.shape, matvec=lambda v: v / diagonal.ravel(), dtype=float
+        )
     return operator, preconditioner
 
 
 def _ssn_step(x, u, z, b, radii, sigma, mass, target, inner_max_iter):
-    for _ in range(inner_max_iter):
+    for inner_iter in range(1, inner_max_iter + 1):
         value, grad = _reduced(x, u, z, b, radii, sigma, mass)
-        norm = np.linalg.norm(grad)
+        norm = frobenius_norm(grad)
         if norm <= target:
-            return u, True
+            return u, True, inner_iter - 1
         hessian, preconditioner = _newton_operator(u, z, b, radii, sigma, mass)
+        # Scale-invariant inexact semismooth Newton forcing: linear at large
+        # gradients (0.01 * norm), superlinear near the root (norm**1.5),
+        # bounded below by 1e-13 * norm to stay above float64 roundoff.
+        cg_atol = max(min(0.01 * norm, norm**1.5), 1e-13 * norm)
         direction, info = cg(
             hessian,
             -grad.ravel(),
             M=preconditioner,
             rtol=0.0,
-            atol=min(0.01, norm**1.5),
+            atol=cg_atol,
             maxiter=max(50, min(u.size, 1000)),
         )
         direction = direction.reshape(u.shape)
@@ -170,14 +233,14 @@ def _ssn_step(x, u, z, b, radii, sigma, mass, target, inner_max_iter):
             # At floating-point precision, accept only an improving residual.
             slack = 10 * np.finfo(float).eps * (1 + abs(value))
             if next_value <= value + 1e-4 * step * slope or (
-                abs(next_value - value) <= slack and np.linalg.norm(next_grad) < norm
+                abs(next_value - value) <= slack and frobenius_norm(next_grad) < norm
             ):
                 u = candidate
                 break
             step *= 0.5
         else:
-            return u, False
-    return u, np.linalg.norm(_reduced(x, u, z, b, radii, sigma, mass)[1]) <= target
+            return u, False, inner_iter
+    return u, frobenius_norm(_reduced(x, u, z, b, radii, sigma, mass)[1]) <= target, inner_max_iter
 
 
 def solve(
@@ -326,6 +389,10 @@ def _solve_prepared(
         extrapolated = z.copy()
         momentum = 1.0
     inner_ok = True
+    stagnated = False
+    stagnation_count = 0
+    best_metric = max(status["relative_gap"], status["kkt_residual"])
+    prev_primal_res = np.inf
     completed_iterations = 0
     for iteration in range(1, max_iter + 1):
         if max(status["relative_gap"], status["kkt_residual"]) <= tol:
@@ -334,18 +401,44 @@ def _solve_prepared(
             # Inexact ALM: do not solve early subproblems to final accuracy.
             # The absolute cap is summable (paper criterion A'); the KKT-based
             # term tightens the solve as the current outer iterate improves.
-            stationarity_scale = 1 + np.linalg.norm(mass * (u - x)) + np.linalg.norm(b.T @ z)
+            prev_u = u
+            prev_z = z
+            stationarity_scale = (
+                1 + frobenius_norm(mass * (u - x)) + frobenius_norm(b.T @ z)
+            )
             requested = 0.2 * max(status["kkt_residual"], tol) * stationarity_scale
             target = max(1e-13, min(0.1 / iteration**1.1, requested) / max(1.0, np.sqrt(sigma)))
-            u, inner_ok = _ssn_step(x, u, z, b, radii, sigma, mass, target, inner_max_iter)
-            z = project_dual(z + sigma * (b @ u), radii, penalty)
-            if iteration % 5 == 0:
-                sigma = min(sigma * 2, 1e6)
+            u, inner_ok, inner_iters = _ssn_step(
+                x, u, z, b, radii, sigma, mass, target, inner_max_iter
+            )
+            bu = b @ u
+            z = project_dual(z + sigma * bu, radii, penalty)
+            primal_res = frobenius_norm(z - prev_z) / (sigma * (1.0 + frobenius_norm(bu)))
+            # Adaptive sigma update tied to primal progress and inner convergence.
+            if not inner_ok:
+                sigma = max(sigma * 0.5, 1e-4)
+            elif primal_res > 0.6 * prev_primal_res and inner_iters <= max(10, inner_max_iter // 2):
+                sigma = min(sigma * 2.5, 1e6)
+            elif inner_iters <= 3 and iteration % 2 == 0:
+                sigma = min(sigma * 2.0, 1e6)
+            prev_primal_res = primal_res
+            # Stagnation guard: exit cleanly if SSNAL stops making progress.
+            u_unchanged = np.allclose(
+                u, prev_u, rtol=0.0, atol=1e-15 * (1.0 + float(np.max(np.abs(u))))
+            )
+            z_unchanged = np.allclose(
+                z, prev_z, rtol=0.0, atol=1e-15 * (1.0 + float(np.max(np.abs(z), initial=0.0)))
+            )
+            no_move = u_unchanged and z_unchanged
         elif solver == "admm":
             u = linear_solve(mass * x + b.T @ (sigma * v - z))
             bu = b @ u
-            v = prox_norm(bu + z / sigma, radii / sigma, penalty)
-            z = project_dual(z + sigma * bu, radii, penalty)
+            # Over-relaxed ADMM (alpha = 1.6) accelerates convergence while
+            # keeping z strictly dual-feasible at every iteration.
+            bu_hat = 1.6 * bu - 0.6 * v
+            v = prox_norm(bu_hat + z / sigma, radii / sigma, penalty)
+            z = project_dual(z + sigma * bu_hat, radii, penalty)
+            no_move = False
         else:
             old_z = z
             primal_at_extrapolation = x - (b.T @ extrapolated) / mass
@@ -354,16 +447,35 @@ def _solve_prepared(
             )
             u = x - (b.T @ z) / mass
             if solver == "fama":
-                next_momentum = (1 + np.sqrt(1 + 4 * momentum**2)) / 2
-                extrapolated = z + (momentum - 1) / next_momentum * (z - old_z)
-                momentum = next_momentum
+                # O'Donoghue-Candes adaptive gradient restart on the dual.
+                if np.sum((extrapolated - z) * (z - old_z)) > 0.0:
+                    momentum = 1.0
+                    extrapolated = z.copy()
+                else:
+                    next_momentum = (1 + np.sqrt(1 + 4 * momentum**2)) / 2
+                    extrapolated = z + (momentum - 1) / next_momentum * (z - old_z)
+                    momentum = next_momentum
             else:
                 extrapolated = z
+            no_move = False
         completed_iterations = iteration
-        if iteration % check_every == 0 or iteration == max_iter:
+        checked = iteration % check_every == 0 or iteration == max_iter
+        if checked or (solver == "ssnal" and (no_move or not inner_ok)):
             status = _diagnostics(x, u, z, b, radii, penalty, mass)
-            if store_history:
+            if checked and store_history:
                 history.append(dict(iteration=iteration, **status))
+            metric = max(status["relative_gap"], status["kkt_residual"])
+            if solver == "ssnal":
+                if metric < best_metric * (1.0 - 1e-6):
+                    best_metric = metric
+                    stagnation_count = 0
+                elif no_move or not inner_ok:
+                    stagnation_count += 1
+                    if stagnation_count >= 3:
+                        stagnated = True
+                        if store_history and not checked:
+                            history.append(dict(iteration=iteration, **status))
+                        break
     solved_in_centered_coordinates = max(status["relative_gap"], status["kkt_residual"]) <= tol
     returned_centers = u + offset if np.any(radii) else original_x.copy()
     # Certificates must describe the actually returned, representable array.
@@ -372,7 +484,12 @@ def _solve_prepared(
     if store_history:
         history[-1].update(status)
     converged = bool(max(status["relative_gap"], status["kkt_residual"]) <= tol)
-    message = "Converged" if converged else "Maximum iterations reached"
+    if converged:
+        message = "Converged"
+    elif stagnated:
+        message = "Stopped due to stagnation; SSNAL made no further progress"
+    else:
+        message = "Maximum iterations reached"
     if solved_in_centered_coordinates and not converged:
         message = "Returned centers cannot meet tolerance at input scale; center or rescale X"
     if not converged and not inner_ok:

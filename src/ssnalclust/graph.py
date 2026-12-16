@@ -8,7 +8,59 @@ from numbers import Integral, Real
 
 import numpy as np
 from scipy import sparse
-from scipy.spatial import KDTree
+from sklearn.neighbors import NearestNeighbors
+
+from .prox import row_norms
+
+
+def _scale_for_knn(X):
+    """Shift and rescale X into [-1, 1] to prevent squared-norm overflow/cancellation."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        shifted = X - X[0]
+    if np.isfinite(shifted).all():
+        scale = float(np.max(np.abs(shifted)))
+        return shifted / scale if scale > 0.0 else shifted
+    scale = float(np.max(np.abs(X)))
+    return X / scale if scale > 0.0 else X
+
+
+def _knn_query(X, k):
+    """Return exact (distances, neighbors) of shape (n_samples, k) excluding self."""
+    n_samples = X.shape[0]
+    x_query = _scale_for_knn(X)
+    nn = NearestNeighbors(n_neighbors=k + 1, metric="euclidean")
+    nn.fit(x_query)
+    neighbors = nn.kneighbors(x_query, return_distance=False)
+    # A tied query need not contain its own index. Select the first k actual
+    # nonself indices instead of assuming that the first result is self.
+    nonself = neighbors != np.arange(n_samples)[:, None]
+    selected = nonself & (np.cumsum(nonself, axis=1) <= k)
+    cols = neighbors[selected]
+    rows = np.repeat(np.arange(n_samples), k)
+    with np.errstate(over="ignore", invalid="ignore"):
+        diffs = X[rows] - X[cols]
+    distances = row_norms(diffs, ord=2)
+    if not np.isfinite(distances).all():
+        raise ValueError("Neighbor distances overflowed; rescale X")
+    distances = distances.reshape(n_samples, k)
+    cols = cols.reshape(n_samples, k)
+    order = np.argsort(distances, axis=1, kind="mergesort")
+    row_idx = np.arange(n_samples)[:, None]
+    return distances[row_idx, order], cols[row_idx, order]
+
+
+def _resolve_median_bandwidth(distances):
+    """Resolve bandwidth='median' from nonnegative edge distances."""
+    flat = np.asarray(distances, dtype=float).ravel()
+    if flat.size == 0:
+        return 1.0
+    med = float(np.median(flat))
+    if med > 0.0:
+        return med
+    positive = flat[flat > 0.0]
+    if positive.size > 0:
+        return float(np.median(positive))
+    return 1.0
 
 
 def graph_from_weights(weights, n_samples):
@@ -94,8 +146,9 @@ def k_neighbors_graph(X, n_neighbors=10, bandwidth=1.0):
         Finite, real, dense observations.
     n_neighbors : int, default=10
         Number of neighbors per observation; must be in [1, n_samples - 1].
-    bandwidth : float, default=1.0
-        Positive, finite Gaussian bandwidth in the units of X.
+    bandwidth : float or {'median'}, default=1.0
+        Positive, finite Gaussian bandwidth in the units of X, or ``'median'``
+        to use the median k-nearest-neighbor distance.
 
     Returns
     -------
@@ -118,25 +171,20 @@ def k_neighbors_graph(X, n_neighbors=10, bandwidth=1.0):
         or not 1 <= n_neighbors < n_samples
     ):
         raise ValueError("n_neighbors must be an integer in [1, n_samples - 1]")
-    if (
+    if bandwidth != "median" and (
         isinstance(bandwidth, (bool, np.bool_))
         or not isinstance(bandwidth, Real)
         or not np.isfinite(bandwidth)
         or bandwidth <= 0
     ):
-        raise ValueError("bandwidth must be positive and finite")
+        raise ValueError("bandwidth must be positive and finite, or 'median'")
 
-    distances, neighbors = KDTree(X).query(X, k=n_neighbors + 1)
-    if not np.isfinite(distances).all():
-        raise ValueError("Neighbor distances overflowed; rescale X")
-    # A tied query need not contain its own index. Select the first k actual
-    # nonself indices instead of assuming that the first result is self.
-    nonself = neighbors != np.arange(n_samples)[:, None]
-    selected = nonself & (np.cumsum(nonself, axis=1) <= n_neighbors)
-    cols = neighbors[selected]
+    distances, neighbors = _knn_query(X, n_neighbors)
+    bw = _resolve_median_bandwidth(distances) if bandwidth == "median" else float(bandwidth)
+    cols = neighbors.ravel()
     rows = np.repeat(np.arange(n_samples), n_neighbors)
     with np.errstate(over="ignore", under="ignore"):
-        values = np.exp(-0.5 * (distances[selected] / bandwidth) ** 2)
+        values = np.exp(-0.5 * (distances.ravel() / bw) ** 2)
     directed = sparse.csr_matrix((values, (rows, cols)), shape=(n_samples, n_samples))
     adjacency = directed.maximum(directed.T).tocsr()
     adjacency.eliminate_zeros()

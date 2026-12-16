@@ -1,0 +1,104 @@
+# ssnalclust
+
+> Convex clustering in Python with certified sparse solvers (SSNAL, ADMM, AMA, FAMA, PDHG), scikit-learn estimators, safe gap screening, a JSON CLI, and 62 machine-checked Lean 4 theorems.
+
+## Problem Formulation
+
+For observations $X \in \mathbb{R}^{n \times d}$ (samples in rows), positive fidelity masses $m_i > 0$, symmetric nonnegative edge weights $w_{ij} \ge 0$, fusion strength $\gamma \ge 0$, and edge norm $q \in \{1, 2, \infty\}$:
+
+$$\min_{U \in \mathbb{R}^{n \times d}} \frac{1}{2} \sum_{i=1}^{n} m_i \|U_i - X_i\|_2^2 + \gamma \sum_{i < j} w_{ij} \|U_i - U_j\|_q$$
+
+With oriented incidence matrix $B \in \mathbb{R}^{m \times n}$ ($(BU)_e = U_i - U_j$ for $i < j$) and radii $r_e = \gamma w_e$, every solve returns independently verified primal-dual certificates:
+- `gap`: nonnegative Fenchel-slack duality gap $P(U) - D(Z) \ge 0$
+- `relative_gap`: $\text{gap} / (1 + |P(U)| + |D(Z)|)$
+- `kkt_residual`: maximum normalized stationarity and Moreau edge-proximal residual
+- `center_error_bound`: $\sqrt{2 \cdot \text{gap} / \min_i m_i} \ge \|U - U^*\|_F$ (for squared-loss models)
+- `converged`: `True` iff both `relative_gap <= tol` and `kkt_residual <= tol`
+- `status_code`: `"converged" | "stagnated" | "max_iter" | "precision_limit" | "failed"`
+
+## Model & Solver Matrix
+
+| Model | Function | Estimator | Solvers | Losses | Penalties | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `complete` | `solve` / `ConvexClusteringProblem` | `ConvexClustering` | `ssnal` (default), `admm`, `ama`, `fama` | `squared` | `l2` (`ssnal`); `l1`, `l2`, `linf` (others) | `SolverResult` |
+| `missing` | `solve_missing` | `MissingConvexClustering` | `pdhg` | `squared` (masked) | `l1`, `l2`, `linf` | `MissingResult` |
+| `generalized` | `solve_generalized` | `GeneralizedConvexClustering` | `ssnal` (default for `l2`), `pdhg` | `huber`, `logistic`, `poisson` | `l2` (`ssnal`); `l1`, `l2`, `linf` (`pdhg`) | `GeneralizedResult` |
+| `sparse` | `solve_sparse` | `SparseConvexClustering` | `pdhg` | `squared` (centered) | `l2` | `StructuredResult` |
+| `biclustering` | `solve_biclustering` | `ConvexBiclustering` | `pdhg` | `squared` | `l2` | `StructuredResult` |
+
+## Key Python Signatures
+
+```python
+from ssnalclust import (
+    # Estimators (scikit-learn compatible; transductive, no .predict())
+    ConvexClustering,              # (gamma=1.0, solver='ssnal', penalty='l2', weights=None, n_neighbors=10, bandwidth=1.0|'median', tol=1e-6, max_iter=200, cluster_tol=1e-4)
+    MissingConvexClustering,       # (weights=None, gamma=1.0, penalty='l2', tol=1e-6, max_iter=10000, cluster_tol=1e-4)
+    GeneralizedConvexClustering,   # (weights=None, gamma=1.0, loss='huber', huber_delta=1.0, penalty='l2', tol=1e-6, max_iter=10000, cluster_tol=1e-4)
+    SparseConvexClustering,        # (weights=None, gamma=1.0, alpha=1.0, feature_weights=None, tol=1e-6, max_iter=10000, cluster_tol=1e-4)
+    ConvexBiclustering,            # (row_weights=None, column_weights=None, gamma_row=1.0, gamma_col=1.0, tol=1e-6, max_iter=10000, cluster_tol=1e-4)
+
+    # Core solvers & streaming paths
+    solve,                         # (X, weights=None, gamma=1.0, penalty='l2', solver='ssnal', tol=1e-6, max_iter=1000, *, sample_weight=None, sigma=1.0, inner_max_iter=100, x0=None, dual0=None, store_history=True, check_every=1)
+    ConvexClusteringProblem,       # (X, weights=None, sample_weight=None) -> .solve(...), .path(gammas, ...), .iter_path(gammas, ...)
+    convex_clustering_path,        # (X, gammas, weights=None, **solver_options)
+    iter_convex_clustering_path,   # (X, gammas, weights=None, **solver_options)
+    summarize_path,                # (results, cluster_tol=1e-4)
+    iter_path_summaries,           # (results, cluster_tol=1e-4)
+
+    # Graphs
+    k_neighbors_graph,             # (X, n_neighbors=10, bandwidth=1.0|'median')
+    connected_k_neighbors_graph,   # (X, n_neighbors=10, bandwidth=1.0|'median')
+    minimum_spanning_tree_graph,   # (X, bandwidth=1.0|'median')
+    self_tuning_graph,             # (X, n_neighbors=10, scale_neighbors=None)
+    graph_from_weights,            # (weights, n_samples) -> (B_csr, edge_weights)
+
+    # Model variants, selection & safe screening
+    solve_missing,                 # (X, weights, gamma=1.0, penalty='l2', tol=1e-6, max_iter=10000, observed=None, *, x0=None, dual0=None, store_history=True, check_every=1)
+    solve_generalized,             # (X, weights=None, gamma=1.0, loss='huber', huber_delta=1.0, penalty='l2', tol=1e-6, max_iter=10000, *, solver='auto', x0=None, dual0=None, store_history=True, check_every=1)
+    solve_sparse,                  # (X, weights=None, gamma=1.0, alpha=1.0, feature_weights=None, tol=1e-6, max_iter=10000, *, x0=None, dual0=None, store_history=True, check_every=1)
+    solve_biclustering,            # (X, row_weights=None, column_weights=None, gamma_row=1.0, gamma_col=1.0, tol=1e-6, max_iter=10000, *, x0=None, dual0=None, store_history=True, check_every=1)
+    select_gamma,                  # (X, gammas, weights, validation_fraction=0.1, random_state=None, **missing_solver_options)
+    safe_screen_edges,             # (problem, result) -> EdgeScreeningResult
+    safe_screen_features,          # (X, result, feature_weights=None, alpha=1.0) -> FeatureScreeningResult
+
+    # Discovery & serialization
+    describe_capabilities,         # () -> dict
+    list_solvers,                  # (model=None, penalty=None) -> list[dict]
+    StatusCode,                    # converged | stagnated | max_iter | precision_limit | failed
+    result_to_dict,                # (result, include_arrays=False) -> dict
+    result_to_json,                # (result, include_arrays=False, indent=None) -> str
+)
+```
+
+## CLI Examples
+
+```bash
+# Discover models, solvers, certificates, and Lean 4 proofs
+ssnalclust capabilities --json
+
+# Fit complete squared-loss clustering with median bandwidth and safe edge screening
+ssnalclust fit data.csv --gamma 0.5 --bandwidth median --screen --json
+
+# Fit missing-data clustering (CSV or JSON with NaN/empty/null entries)
+ssnalclust fit incomplete.csv --model missing --gamma 0.5 --json
+
+# Fit generalized loss (Huber, logistic, or Poisson) via SSNAL or PDHG
+ssnalclust fit counts.npy --model generalized --loss poisson --gamma 0.2 --solver ssnal --json
+
+# Stream a warm-started clustering path
+ssnalclust path data.npy --gammas 0.05,0.2,0.5,1.0,2.0 --bandwidth median --json
+
+# Inspect environment, dependency versions, and Lean 4 formalization
+ssnalclust doctor --json
+```
+
+## Documentation & Formal Proofs
+
+- [README](README.md): Quick start, models, CLI, and Lean 4 overview
+- [User Guide](docs/user_guide.md): End-to-end scientific workflow, scaling, graphs, and certificates
+- [Model Definitions](docs/models.md): Complete, missing, generalized, feature-sparse, and biclustering formulations
+- [API Reference](docs/api.md): Complete public API documentation
+- [Newton Operator](docs/newton_operator.md): Generalized Hessian, fused-Laplacian sparse LU preconditioning, and numerical scaling
+- [Estimator Compatibility](docs/api_compatibility.md): scikit-learn protocol conformance and transductive boundaries
+- [Lean 4 Formal Verification](formal/README.md): 62 theorems/lemmas (0 `sorry`s) across `Moreau.lean`, `Duality.lean`, `NewtonOperator.lean`, and `MissingBox.lean`
+- [Agent Developer Guide](AGENTS.md): Repository architecture, invariants, and verification commands

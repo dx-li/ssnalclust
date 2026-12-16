@@ -1,6 +1,46 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-16
+
+### Highlights
+
+- **Lean 4 formal verification**: Added a machine-checked Lean 4 + Mathlib
+  formalization (`formal/SsnalClustFormal/`, 62 theorems and lemmas across 4
+  modules, 0 `sorry`s) covering $L_2$/$L_1$ Moreau decompositions and KKT
+  equivalence (`Moreau.lean`), graph adjoint identity, weak duality, Fenchel
+  slack, `center_error_bound`, and safe edge separation (`Duality.lean`),
+  Clarke Jacobian bounds, strict PD of the SSNAL Hessian, and fused-Laplacian
+  preconditioner dominance (`NewtonOperator.lean`), and observed-range box
+  clipping and exact boxed dual slacks for missing-data clustering
+  (`MissingBox.lean`).
+- **P0 correctness & numerical fixes**: Fixed critical solver, certificate,
+  estimator validation, and edge-case bugs uncovered during the full
+  mathematical and code audit.
+- **State-of-the-art solver & modeling upgrades**:
+  - Fused-Laplacian sparse LU preconditioning with adaptive augmented
+    Lagrangian penalty $\sigma$ in SSNAL.
+  - Generalized-loss SSNAL solver for Huber, Bernoulli-logistic, and Poisson
+    fidelities alongside PDHG.
+  - Adaptive gradient restart (O'Donoghue–Candès) in FAMA.
+  - Over-relaxed ADMM ($\alpha = 1.6$) with cached sparse Cholesky/LU
+    factorizations.
+  - Residual-balanced Chambolle–Pock (Algorithm 2) and diagonal
+    preconditioning in PDHG.
+  - Safe primal-dual gap screening (`safe_screen_edges`, `safe_screen_features`)
+    certifying exact non-merged edges and active/inactive features.
+  - Scale-invariant `bandwidth="median"` heuristic across kNN and MST graph
+    builders.
+- **Agent-native interfaces**: Added machine-readable capability discovery
+  (`describe_capabilities`, `list_solvers`), structured JSON/dict serialization
+  (`result_to_dict`, `result_to_json`, `StatusCode`), the `ssnalclust` CLI
+  (`capabilities`, `fit`, `path`, `doctor`), and repository agent guides
+  (`AGENTS.md`, `llms.txt`).
+- **Documentation & empirical studies**: Rewrote human-first documentation
+  (`README.md`, `docs/index.md`, `docs/api_compatibility.md`,
+  `docs/newton_operator.md`) and shipped all previously unreleased scientific
+  validation suites, galleries, streaming paths, and certificate audits below.
+
+### Included from 0.1.0–0.2.0 development cycle
 
 - Add offline real-data galleries with figures and saved diagnostics for all
   classical solver/norm combinations, missing entries, feature-sparse

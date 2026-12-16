@@ -4,6 +4,7 @@ from numbers import Real
 
 import numpy as np
 from scipy import sparse
+from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import factorized
 
 from .graph import graph_from_weights
@@ -56,8 +57,30 @@ class ConvexClusteringProblem:
                 )
             self._mass = masses[:, None]
         self._original_x = x
-        self._offset = np.average(x, axis=0, weights=self._mass[:, 0])
-        self._x = x - self._offset
+        # Center per connected component so disconnected components with huge
+        # opposite offsets (e.g. +/-1e14) keep exact zero-offset precision.
+        if self._b.shape[0] > 0:
+            n_comp, comp_labels = connected_components(self._b.T @ self._b, directed=False)
+        else:
+            n_comp, comp_labels = len(x), np.arange(len(x), dtype=np.intp)
+        masses_1d = self._mass[:, 0]
+        comp_max_mass = np.zeros(n_comp, dtype=float)
+        np.maximum.at(comp_max_mass, comp_labels, masses_1d)
+        scaled_mass = masses_1d / comp_max_mass[comp_labels]
+        comp_mass = np.zeros(n_comp, dtype=float)
+        np.add.at(comp_mass, comp_labels, scaled_mass)
+        weights_norm = (scaled_mass / comp_mass[comp_labels])[:, None]
+        comp_means = np.zeros((n_comp, x.shape[1]), dtype=float)
+        with np.errstate(over="ignore", invalid="ignore"):
+            np.add.at(comp_means, comp_labels, weights_norm * x)
+            offset = comp_means[comp_labels]
+            centered = x - offset
+        if np.isfinite(offset).all() and np.isfinite(centered).all():
+            self._offset = offset
+            self._x = centered
+        else:
+            self._offset = np.zeros_like(x)
+            self._x = x.copy()
         degree = np.asarray(self._b.power(2).sum(axis=0)).ravel()
         self._lipschitz = 2 * float(np.max(degree / self._mass[:, 0]))
         self._factorization = None

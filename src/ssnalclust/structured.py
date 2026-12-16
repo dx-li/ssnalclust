@@ -13,11 +13,12 @@ import numpy as np
 from scipy import sparse
 
 from .graph import graph_from_weights
-from .prox import project_dual
+from .prox import frobenius_norm, project_dual, row_norms
+from .serialization import _StatusResultMixin
 
 
-@dataclass
-class StructuredResult:
+@dataclass(repr=False)
+class StructuredResult(_StatusResultMixin):
     """Solution, feasible dual variables, and measured KKT diagnostics.
 
     ``duals`` maps penalty names to arrays with groups in rows: ``row`` has
@@ -49,6 +50,16 @@ class StructuredResult:
     dual_objective: float = float("nan")
     gap: float = float("nan")
     relative_gap: float = float("nan")
+
+    @property
+    def center_error_bound(self):
+        """Frobenius centroid error bound from 1-strong convexity and the gap.
+
+        In exact arithmetic ||U - U*||_F <= sqrt(2 * gap).
+        """
+        if not np.isfinite(self.gap):
+            return float("nan")
+        return float(np.sqrt(2.0 * max(self.gap, 0.0)))
 
 
 def _data(X):
@@ -110,12 +121,12 @@ def _diagnostics(X, U, duals, terms):
     for term in terms:
         Z = duals[term.name]
         differences = term.forward(U)
-        norm_Z = np.linalg.norm(Z, axis=1)
+        norm_Z = row_norms(Z, ord=2)
         feasibility_slack = 32 * np.finfo(float).eps * term.radii
         if np.any(norm_Z > term.radii + feasibility_slack):
             raise ValueError("Structured dual variables are outside their feasible norm balls")
         adjoint += term.adjoint(Z)
-        group_penalties = term.radii * np.linalg.norm(differences, axis=1)
+        group_penalties = term.radii * row_norms(differences, ord=2)
         pairings = np.einsum("ij,ij->i", Z, differences)
         slacks = group_penalties - pairings
         # Feasibility makes each Fenchel slack nonnegative. Only cancellation
@@ -131,12 +142,12 @@ def _diagnostics(X, U, duals, terms):
         proximal_residual = Z - project_dual(Z + differences, term.radii)
         residual = max(
             residual,
-            np.linalg.norm(proximal_residual)
-            / (1 + np.linalg.norm(differences) + np.linalg.norm(Z)),
+            frobenius_norm(proximal_residual)
+            / (1 + frobenius_norm(differences) + frobenius_norm(Z)),
         )
     stationarity_vector = U - X + adjoint
-    stationarity = np.linalg.norm(stationarity_vector) / (
-        1 + np.linalg.norm(U - X) + np.linalg.norm(adjoint)
+    stationarity = frobenius_norm(stationarity_vector) / (
+        1 + frobenius_norm(U - X) + frobenius_norm(adjoint)
     )
     gap = 0.5 * np.sum(stationarity_vector**2) + fenchel_gap
     dual_objective = dual_linear - 0.5 * np.sum(adjoint**2)
@@ -152,37 +163,94 @@ def _diagnostics(X, U, duals, terms):
     return status
 
 
-def _pdhg(X, terms, tol, max_iter):
+def _pdhg(X, terms, tol, max_iter, x0=None, dual0=None, store_history=True, check_every=1):
     _scalar(tol, "tol", positive=True)
     if isinstance(max_iter, (bool, np.bool_)) or not isinstance(max_iter, Integral) or max_iter < 1:
         raise ValueError("max_iter must be a positive integer")
-    U = X.copy()
+    if not isinstance(store_history, (bool, np.bool_)):
+        raise ValueError("store_history must be boolean")
+    if (
+        isinstance(check_every, (bool, np.bool_))
+        or not isinstance(check_every, Integral)
+        or check_every < 1
+    ):
+        raise ValueError("check_every must be a positive integer")
+    if x0 is not None:
+        if np.iscomplexobj(x0):
+            raise ValueError("x0 must be real")
+        U = np.array(x0, dtype=float, copy=True)
+        if U.shape != X.shape or not np.isfinite(U).all():
+            raise ValueError("x0 must be finite with the shape of X")
+    else:
+        U = X.copy()
     extrapolated = U.copy()
-    duals = {term.name: np.zeros_like(term.forward(U)) for term in terms}
+    duals = {}
+    if dual0 is not None and not isinstance(dual0, dict):
+        raise ValueError("dual0 must be a dictionary mapping penalty names to dual arrays")
+    for term in terms:
+        expected_shape = term.forward(U).shape
+        if dual0 is not None and term.name in dual0:
+            raw_z = dual0[term.name]
+            if np.iscomplexobj(raw_z):
+                raise ValueError(f"dual0['{term.name}'] must be real")
+            Z = np.array(raw_z, dtype=float, copy=True)
+            if Z.shape != expected_shape or not np.isfinite(Z).all():
+                raise ValueError(
+                    f"dual0['{term.name}'] must be finite with shape {expected_shape}"
+                )
+            duals[term.name] = project_dual(Z, term.radii)
+        else:
+            duals[term.name] = np.zeros(expected_shape, dtype=float)
     active = [term for term in terms if np.any(term.radii)]
     status = _diagnostics(X, U, duals, terms)
-    history = [dict(iteration=0, **status)]
+    history = [dict(iteration=0, **status)] if store_history else []
     bound = sum(term.norm_bound_squared for term in active)
-    # tau * sigma * ||K||^2 < 1 for the vertically stacked operator K.
-    step = 0.99 / np.sqrt(bound) if bound else 1.0
+    # Chambolle-Pock Algorithm 2 with residual-balanced step adaptation,
+    # exploiting 1-strong convexity of 0.5 ||U-X||_F^2 while keeping
+    # tau_k * sigma_k = 0.99^2 / bound invariant and bounding total variation.
+    tau = 0.99 / np.sqrt(bound) if bound else 1.0
+    sigma = tau
+    rebalance_weight = 1.0
+    completed_iterations = 0
     for iteration in range(1, max_iter + 1):
         if max(status["kkt_residual"], status["relative_gap"]) <= tol:
             break
         adjoint = np.zeros_like(U)
+        d_res_terms = 0.0
         for term in active:
-            Z = project_dual(duals[term.name] + step * term.forward(extrapolated), term.radii)
+            old_z = duals[term.name]
+            Z = project_dual(old_z + sigma * term.forward(extrapolated), term.radii)
             duals[term.name] = Z
             adjoint += term.adjoint(Z)
+            d_res_terms = float(np.hypot(d_res_terms, frobenius_norm(Z - old_z)))
         previous = U
         # prox_{tau f}(V), f(U) = 0.5 ||U-X||_F^2.
-        U = (U - step * adjoint + step * X) / (1 + step)
-        extrapolated = 2 * U - previous
-        status = _diagnostics(X, U, duals, terms)
-        history.append(dict(iteration=iteration, **status))
+        U = (U - tau * adjoint + tau * X) / (1.0 + tau)
+        du = U - previous
+        p_res = frobenius_norm(du) / tau
+        d_res = d_res_terms / sigma
+        theta = 1.0 / np.sqrt(1.0 + 2.0 * tau)
+        if p_res < 0.5 * d_res and sigma / tau < 1e4:
+            tau *= theta
+            sigma /= theta
+            extrapolated = U + theta * du
+        elif d_res < 0.5 * p_res and tau / sigma < 1e4 and rebalance_weight > 1e-4:
+            inv_step = 1.0 + rebalance_weight * (1.0 / theta - 1.0)
+            tau *= inv_step
+            sigma /= inv_step
+            rebalance_weight *= 0.95
+            extrapolated = U + theta * du
+        else:
+            extrapolated = 2.0 * U - previous
+        completed_iterations = iteration
+        if iteration % check_every == 0 or iteration == max_iter:
+            status = _diagnostics(X, U, duals, terms)
+            if store_history:
+                history.append(dict(iteration=iteration, **status))
     return StructuredResult(
         centers=U,
         **status,
-        n_iter=len(history) - 1,
+        n_iter=completed_iterations,
         converged=max(status["kkt_residual"], status["relative_gap"]) <= tol,
         history=history,
         duals=duals,
@@ -190,7 +258,18 @@ def _pdhg(X, terms, tol, max_iter):
 
 
 def solve_biclustering(
-    X, row_weights=None, column_weights=None, gamma_row=1.0, gamma_col=1.0, tol=1e-6, max_iter=10000
+    X,
+    row_weights=None,
+    column_weights=None,
+    gamma_row=1.0,
+    gamma_col=1.0,
+    tol=1e-6,
+    max_iter=10000,
+    *,
+    x0=None,
+    dual0=None,
+    store_history=True,
+    check_every=1,
 ):
     r"""Solve convex row-and-column fusion without centering the input.
 
@@ -213,6 +292,14 @@ def solve_biclustering(
         Maximum relative primal-dual gap and normalized KKT residual.
     max_iter : int, default=10000
         Maximum PDHG iterations. Check ``result.converged`` after solving.
+    x0 : array-like, optional
+        Warm-start centroids of shape (n_samples, n_features).
+    dual0 : dict, optional
+        Warm-start dual dictionary mapping ``'row'`` and/or ``'column'`` to arrays.
+    store_history : bool, default=True
+        Record checked iterations in ``result.history``.
+    check_every : int, default=1
+        Evaluate convergence diagnostics every this many iterations.
 
     Returns
     -------
@@ -226,11 +313,31 @@ def solve_biclustering(
         _graph_term("row", Br, _radii(gamma_row, wr, "gamma_row")),
         _graph_term("column", Bc, _radii(gamma_col, wc, "gamma_col"), transpose=True),
     ]
-    return _pdhg(X, terms, tol, max_iter)
+    return _pdhg(
+        X,
+        terms,
+        tol,
+        max_iter,
+        x0=x0,
+        dual0=dual0,
+        store_history=store_history,
+        check_every=check_every,
+    )
 
 
 def solve_sparse(
-    X, weights=None, gamma=1.0, alpha=1.0, feature_weights=None, tol=1e-6, max_iter=10000
+    X,
+    weights=None,
+    gamma=1.0,
+    alpha=1.0,
+    feature_weights=None,
+    tol=1e-6,
+    max_iter=10000,
+    *,
+    x0=None,
+    dual0=None,
+    store_history=True,
+    check_every=1,
 ):
     r"""Solve feature-sparse convex clustering after centering each feature.
 
@@ -259,6 +366,14 @@ def solve_sparse(
         Maximum relative primal-dual gap and normalized KKT residual.
     max_iter : int, default=10000
         Maximum PDHG iterations. Check ``result.converged`` after solving.
+    x0 : array-like, optional
+        Warm-start centered centroids of shape (n_samples, n_features).
+    dual0 : dict, optional
+        Warm-start dual dictionary mapping ``'row'`` and/or ``'feature'`` to arrays.
+    store_history : bool, default=True
+        Record checked iterations in ``result.history``.
+    check_every : int, default=1
+        Evaluate convergence diagnostics every this many iterations.
 
     Returns
     -------
@@ -290,7 +405,16 @@ def solve_sparse(
             "feature", _radii(alpha, feature_weights, "alpha"), lambda u: u.T, lambda z: z.T, 1.0
         ),
     ]
-    result = _pdhg(X, terms, tol, max_iter)
+    result = _pdhg(
+        X,
+        terms,
+        tol,
+        max_iter,
+        x0=x0,
+        dual0=dual0,
+        store_history=store_history,
+        check_every=check_every,
+    )
     result.offset = offset
-    result.feature_norms = np.linalg.norm(result.centers, axis=0)
+    result.feature_norms = row_norms(result.centers.T, ord=2)
     return result

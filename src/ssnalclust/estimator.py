@@ -11,6 +11,7 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils.validation import check_array, validate_data
 
 from .graph import k_neighbors_graph
+from .prox import row_norms
 from .solvers import solve
 
 
@@ -25,12 +26,18 @@ def _centroid_labels(centers, tolerance):
         relabel = np.empty(len(first), dtype=np.intp)
         relabel[np.argsort(first)] = np.arange(len(first))
         return relabel[expanded]
+    if tolerance == 0:
+        return np.arange(len(centers), dtype=np.intp)
     # Traverse the implicit radius graph without materializing its potentially
-    # quadratic number of edges (a fully fused solution forms a clique).
+    # quadratic number of edges. Use the triangle inequality (2*tol outer ball)
+    # to avoid re-querying interior points of nearly-fused clusters.
     tree = cKDTree(centers)
     labels = np.full(len(centers), -1, dtype=np.intp)
     remaining = len(centers)
     label = 0
+    with np.errstate(over="ignore"):
+        radius_2 = 2.0 * tolerance * (1.0 + 1e-12)
+    tol_margin = tolerance * (1.0 + 1e-12)
     for seed in range(len(centers)):
         if labels[seed] != -1:
             continue
@@ -39,11 +46,31 @@ def _centroid_labels(centers, tolerance):
         pending = [seed]
         while pending and remaining:
             node = pending.pop()
-            neighbors = np.asarray(tree.query_ball_point(centers[node], tolerance), dtype=np.intp)
+            center = centers[node]
+            neighbors = np.asarray(tree.query_ball_point(center, tolerance), dtype=np.intp)
             new = neighbors[labels[neighbors] == -1]
+            if len(new) == 0:
+                continue
             labels[new] = label
             remaining -= len(new)
-            pending.extend(new.tolist())
+            if not remaining:
+                break
+            if len(new) == 1 or not np.isfinite(radius_2):
+                pending.extend(new.tolist())
+                continue
+            # Any unlabeled point within tol of some q in new must lie within
+            # 2*tol of center. If none exist, no point in new needs expansion.
+            outer = np.asarray(tree.query_ball_point(center, radius_2), dtype=np.intp)
+            unlabeled_outer = outer[labels[outer] == -1]
+            if len(unlabeled_outer) == 0:
+                continue
+            d_outer_min = float(np.min(row_norms(centers[unlabeled_outer] - center, ord=2)))
+            min_needed = d_outer_min - tol_margin
+            if min_needed <= 0.0:
+                pending.extend(new.tolist())
+            else:
+                d_new = row_norms(centers[new] - center, ord=2)
+                pending.extend(new[d_new >= min_needed].tolist())
         label += 1
     return labels
 
@@ -68,8 +95,9 @@ class ConvexClustering(ClusterMixin, BaseEstimator):
         build a symmetric Gaussian weighted nearest-neighbor graph from X.
     n_neighbors : int, default=10
         Number of neighbors when weights is None, clipped to n_samples - 1.
-    bandwidth : float, default=1.0
-        Gaussian bandwidth when weights is None.
+    bandwidth : float or {'median'}, default=1.0
+        Gaussian bandwidth when weights is None. ``'median'`` sets the
+        bandwidth to the median k-nearest-neighbor distance.
     tol : float, default=1e-6
         Optimization convergence tolerance.
     max_iter : int, default=200
@@ -174,12 +202,13 @@ class ConvexClustering(ClusterMixin, BaseEstimator):
                 or self.n_neighbors < 1
             ):
                 raise ValueError("n_neighbors must be a positive integer")
-            if (
-                not isinstance(self.bandwidth, Real)
+            if self.bandwidth != "median" and (
+                isinstance(self.bandwidth, (bool, np.bool_))
+                or not isinstance(self.bandwidth, Real)
                 or not np.isfinite(self.bandwidth)
                 or self.bandwidth <= 0
             ):
-                raise ValueError("bandwidth must be finite and positive")
+                raise ValueError("bandwidth must be finite and positive, or 'median'")
             weights = (
                 sparse.csr_matrix((1, 1))
                 if len(X) == 1

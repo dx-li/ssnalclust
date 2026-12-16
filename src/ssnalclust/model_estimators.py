@@ -26,6 +26,8 @@ def _publish(estimator, result):
     if hasattr(result, "gap"):
         estimator.dual_gap_ = result.gap
         estimator.relative_dual_gap_ = result.relative_gap
+    if hasattr(result, "center_error_bound"):
+        estimator.center_error_bound_ = result.center_error_bound
     estimator.converged_ = result.converged
     if not result.converged:
         warnings.warn(
